@@ -1,0 +1,24 @@
+# Entornos virtuales
+.venv/
+venv/
+
+# Archivos temporales de Python
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Variables de entorno y credenciales
+.env
+.env.*
+
+# Archivos temporales
+*.tmp
+
+# Configuración local del editor
+.vscode/
+
+# Modelos entrenados
+*.pt
+*.pth
