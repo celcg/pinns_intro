@@ -6,9 +6,18 @@ from numbers import Integral
 import numpy as np
 import torch
 from torch import nn
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 from .measures import solution_measures, validation_measures
 from .problems import Poisson1D, Poisson2D
+
+
+_DEFAULT_LEARNING_RATE = 0.001
+
+
+def _validate_learning_rate(value):
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("learning_rate debe ser finita y positiva")
 
 
 def _differentiate(values, x, *, create_graph, retain_graph=None):
@@ -70,8 +79,14 @@ def compute_loss(model, x_r, x_b, u_boundary, lambda_b=1.0, *, f):
 class PINN(nn.Module):
     """Red con capas ocultas Tanh y salida lineal."""
 
-    def __init__(self, hidden_layers=(32, 32, 32), *, seed=42, input_dim=1):
+    def __init__(
+        self, hidden_layers=(32, 32, 32), *, seed=42, input_dim=1,
+        sampling="random", learning_rate=_DEFAULT_LEARNING_RATE, crear_scheduler=None,
+    ):
         super().__init__()
+        self.sampling = sampling
+        self.learning_rate = learning_rate
+        self.crear_scheduler = crear_scheduler
         hidden_layers = tuple(hidden_layers)
         if not hidden_layers or any(
             not isinstance(width, Integral) or width <= 0 or width % 2
@@ -91,6 +106,35 @@ class PINN(nn.Module):
                 in_features = int(width)
             layers.append(nn.Linear(in_features, 1))
             self.network = nn.Sequential(*layers)
+
+    @property
+    def sampling(self):
+        return self._sampling
+
+    @sampling.setter
+    def sampling(self, value):
+        if value not in ("random", "halton", "scrambled_halton"):
+            raise ValueError("sampling debe ser random, halton o scrambled_halton")
+        self._sampling = value
+
+    @property
+    def learning_rate(self):
+        return self._learning_rate
+
+    @learning_rate.setter
+    def learning_rate(self, value):
+        _validate_learning_rate(value)
+        self._learning_rate = float(value)
+
+    @property
+    def crear_scheduler(self):
+        return self._crear_scheduler
+
+    @crear_scheduler.setter
+    def crear_scheduler(self, factory):
+        if factory is not None and not callable(factory):
+            raise TypeError("crear_scheduler debe ser una función que reciba el optimizador")
+        self._crear_scheduler = factory
 
     def forward(self, x):
         return self.network(x)
@@ -183,6 +227,25 @@ class PINNTrainer:
             device="cpu",
         )
 
+    def _training_sampler(self, generator, seed):
+        sampling = getattr(self.model, "sampling", "random")
+        if sampling == "random":
+            return lambda n_points: self._sample(n_points, generator)
+
+        from scipy.stats import qmc
+
+        engine = qmc.Halton(d=self.dimension, scramble=(sampling == "scrambled_halton"), rng=seed)
+        if sampling == "halton":
+            engine.fast_forward(1)
+        a, b = self.problem.domain
+        dtype = self._tensor(a).dtype
+
+        def sample(n_points):
+            points = torch.as_tensor(engine.random(n_points), dtype=dtype, device="cpu")
+            return a + (b - a) * points
+
+        return sample
+
     @staticmethod
     def _loss_record(step, losses):
         total, residual, boundary = losses
@@ -215,16 +278,20 @@ class PINNTrainer:
         return record
 
     def fit(
-        self, *, n_steps=5000, learning_rate=0.001, n_collocation=30, resample=True,
+        self, *, n_steps=5000, learning_rate=None, n_collocation=30, resample=True,
         n_training_points=None, n_validation=200, validate_every=25, seed=42, validation_seed=43,
-        u_exact=None,
+        u_exact=None, crear_scheduler=None,
     ):
         """Entrena la red actual y devuelve historiales de entrenamiento y validación.
 
         Con n_training_points, cada lote se extrae de un conjunto fijo de
         puntos interiores, sin repetir puntos dentro del mismo lote.
-        Las semillas de fit controlan el muestreo. La inicialización de la red
-        se controla al construir PINN.
+        El muestreo interior y, si se omite learning_rate, la tasa de Adam
+        se toman de la red al empezar. La validación conserva su muestra uniforme.
+        crear_scheduler recibe el optimizador recién creado. Si se omite, se
+        usa el configurado en la red. Adam mantiene una tasa fija si no hay scheduler.
+        Las semillas de fit controlan el muestreo y la semilla de PINN controla
+        la inicialización de la red.
         """
         for name, value in (
             ("n_steps", n_steps), ("n_collocation", n_collocation),
@@ -232,8 +299,9 @@ class PINNTrainer:
         ):
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
                 raise ValueError(f"{name} debe ser un entero positivo")
-        if not np.isfinite(learning_rate) or learning_rate <= 0:
-            raise ValueError("learning_rate debe ser finita y positiva")
+        if learning_rate is None:
+            learning_rate = getattr(self.model, "learning_rate", _DEFAULT_LEARNING_RATE)
+        _validate_learning_rate(learning_rate)
 
         if n_training_points is not None:
             if (
@@ -244,19 +312,24 @@ class PINNTrainer:
                 raise ValueError("n_training_points debe ser un entero al menos igual a n_collocation")
 
         optimizer = torch.optim.Adam(self.model.parameters(), lr=learning_rate)
+        if crear_scheduler is None:
+            crear_scheduler = getattr(self.model, "crear_scheduler", None)
+        scheduler = crear_scheduler(optimizer) if crear_scheduler is not None else None
+        usa_meseta = isinstance(scheduler, ReduceLROnPlateau)
         training_generator = torch.Generator(device="cpu").manual_seed(seed)
+        sample_training = self._training_sampler(training_generator, seed)
         validation_generator = torch.Generator(device="cpu").manual_seed(validation_seed)
         x_validation = self._sample(n_validation, validation_generator)
         x_training = None
         if n_training_points is not None:
-            x_training = self._sample(n_training_points, training_generator)
+            x_training = sample_training(n_training_points)
         history = {"training": [], "validation": []}
 
         for step in range(1, n_steps + 1):
             self.model.train()
             if resample or step == 1:
                 if x_training is None:
-                    x_batch = self._sample(n_collocation, training_generator)
+                    x_batch = sample_training(n_collocation)
                 else:
                     indices = torch.randperm(n_training_points, generator=training_generator)
                     x_batch = x_training[indices[:n_collocation]]
@@ -264,13 +337,18 @@ class PINNTrainer:
             loss, residual_loss, boundary_loss = self.loss(x_batch)
             loss.backward()
             optimizer.step()
+            if scheduler is not None and not usa_meseta:
+                scheduler.step()
             history["training"].append(
                 self._loss_record(step, (loss, residual_loss, boundary_loss))
             )
 
             if step % validate_every == 0 or step == n_steps:
                 self.model.eval()
-                history["validation"].append(self._validate(step, x_validation, u_exact))
+                validation = self._validate(step, x_validation, u_exact)
+                history["validation"].append(validation)
+                if usa_meseta:
+                    scheduler.step(validation["loss"])
 
         return history
 
@@ -324,17 +402,19 @@ class PINNTrainer:
 
 def training_pinn_batches(
     batch_size=30,
-    learning_rate=0.001,
+    learning_rate=_DEFAULT_LEARNING_RATE,
     n_iteraciones=5000,
     *,
     problem: Poisson1D | Poisson2D,
     n_neuronas=32,
     n_capas=3,
     lambda_b=1.0,
+    sampling="random",
     n_validation=200,
     n_boundary_per_side=32,
     u_exact=None,
     mostrar_curvas=True,
+    crear_scheduler=None,
 ):
     """Entrena por minilotes y devuelve la red y los errores de validación.
 
@@ -343,12 +423,15 @@ def training_pinn_batches(
     if isinstance(n_capas, bool) or not isinstance(n_capas, Integral) or n_capas < 1:
         raise ValueError("Debe haber al menos una capa oculta")
     input_dim = 2 if isinstance(problem, Poisson2D) else 1
-    red = PINN((n_neuronas,) * n_capas, input_dim=input_dim)
+    red = PINN(
+        (n_neuronas,) * n_capas, input_dim=input_dim,
+        sampling=sampling, learning_rate=learning_rate, crear_scheduler=crear_scheduler,
+    )
     trainer = PINNTrainer(
         problem, red, boundary_weight=lambda_b, n_boundary_per_side=n_boundary_per_side
     )
     history = trainer.fit(
-        n_collocation=batch_size, learning_rate=learning_rate, n_steps=n_iteraciones,
+        n_collocation=batch_size, n_steps=n_iteraciones,
         n_validation=n_validation, u_exact=u_exact,
     )
     validation = history["validation"]
@@ -403,12 +486,14 @@ def _mostrar_curvas(history, con_exacta):
 def search_pinn(
     problem: Poisson1D | Poisson2D,
     *,
-    learning_rates=(0.001,),
+    learning_rates=(_DEFAULT_LEARNING_RATE,),
     batch_sizes=(30,),
     training_points=(None,),
     iterations=(5000,),
+    sampling="random",
     n_validation=200,
     u_exact=None,
+    crear_scheduler=None,
 ):
     """Devuelve el entrenador ganador y las configuraciones ordenadas por pérdida de validación."""
     configurations = list(product(learning_rates, batch_sizes, training_points, iterations))
@@ -423,9 +508,12 @@ def search_pinn(
     best_loss = float("inf")
     for learning_rate, batch_size, n_training_points, n_steps in configurations:
         input_dim = 2 if isinstance(problem, Poisson2D) else 1
-        trainer = PINNTrainer(problem, PINN(input_dim=input_dim))
+        model = PINN(
+            input_dim=input_dim, sampling=sampling, learning_rate=learning_rate,
+            crear_scheduler=crear_scheduler,
+        )
+        trainer = PINNTrainer(problem, model)
         history = trainer.fit(
-            learning_rate=learning_rate,
             n_collocation=batch_size,
             n_training_points=n_training_points,
             n_steps=n_steps,
